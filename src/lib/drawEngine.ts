@@ -230,6 +230,7 @@ function requireDb() {
 interface RawRoom {
   id: string;
   hostToken: string;
+  allowEveryoneControl?: boolean;
   status: 'waiting' | 'drawing' | 'completed';
   controlMode: ControlMode;
   drawMethod: 'ladder' | 'ball' | 'roulette';
@@ -283,6 +284,15 @@ function toParticipantRecord(
   return rec;
 }
 
+function canControlRoom(
+  raw: RawRoom,
+  hostToken: string | null | undefined
+): boolean {
+  return Boolean(
+    (hostToken && raw.hostToken === hostToken) || raw.allowEveryoneControl
+  );
+}
+
 /**
  * Host Batch Draw:
  * Computes a fair Fisher-Yates 1:1 mapping for all participants and writes the
@@ -291,11 +301,8 @@ function toParticipantRecord(
  */
 export async function startHostBatchDraw(
   roomId: string,
-  hostToken: string
+  hostToken: string | null
 ): Promise<DrawSession> {
-  if (!hostToken) {
-    throw new Error('방장 권한이 없습니다.');
-  }
   const db = requireDb();
   const roomRef = ref(db, `${ROOMS_PATH}/${roomId}`);
   const snap = await get(roomRef);
@@ -305,8 +312,8 @@ export async function startHostBatchDraw(
   }
 
   const raw = snap.val() as RawRoom;
-  if (raw.hostToken !== hostToken) {
-    throw new Error('방장 권한이 일치하지 않습니다.');
+  if (!canControlRoom(raw, hostToken)) {
+    throw new Error('방장 권한이 없습니다.');
   }
 
   const participants = normalizeParticipantsList(raw.participants);
@@ -367,15 +374,12 @@ export async function startHostBatchDraw(
 }
 
 /**
- * Transitions the room from `drawing` to `completed` (host-verified).
+ * Transitions the room from `drawing` to `completed` (host or open-control verified).
  */
 export async function completeDrawSession(
   roomId: string,
-  hostToken: string
+  hostToken: string | null
 ): Promise<void> {
-  if (!hostToken) {
-    throw new Error('방장 권한이 없습니다.');
-  }
   const db = requireDb();
   const roomRef = ref(db, `${ROOMS_PATH}/${roomId}`);
   const snap = await get(roomRef);
@@ -383,8 +387,8 @@ export async function completeDrawSession(
     throw new Error('존재하지 않는 방입니다.');
   }
   const raw = snap.val() as RawRoom;
-  if (raw.hostToken !== hostToken) {
-    throw new Error('방장 권한이 일치하지 않습니다.');
+  if (!canControlRoom(raw, hostToken)) {
+    throw new Error('방장 권한이 없습니다.');
   }
   await update(roomRef, { status: 'completed' });
 }
@@ -395,11 +399,8 @@ export async function completeDrawSession(
  */
 export async function startSelfPickDraw(
   roomId: string,
-  hostToken: string
+  hostToken: string | null
 ): Promise<DrawSession> {
-  if (!hostToken) {
-    throw new Error('방장 권한이 없습니다.');
-  }
   const db = requireDb();
   const roomRef = ref(db, `${ROOMS_PATH}/${roomId}`);
   const snap = await get(roomRef);
@@ -409,8 +410,8 @@ export async function startSelfPickDraw(
   }
 
   const raw = snap.val() as RawRoom;
-  if (raw.hostToken !== hostToken) {
-    throw new Error('방장 권한이 일치하지 않습니다.');
+  if (!canControlRoom(raw, hostToken)) {
+    throw new Error('방장 권한이 없습니다.');
   }
 
   const participants = normalizeParticipantsList(raw.participants);
@@ -581,7 +582,7 @@ export async function pickSeatTransaction(
  */
 export async function pickSeatForParticipantByHost(
   roomId: string,
-  hostToken: string,
+  hostToken: string | null,
   participantId: string
 ): Promise<{
   seat: Seat;
@@ -589,10 +590,6 @@ export async function pickSeatForParticipantByHost(
   completedAll: boolean;
   activeDraw: ActiveDraw;
 }> {
-  if (!hostToken || hostToken.trim().length === 0) {
-    throw new Error('방장 권한이 없습니다.');
-  }
-
   const db = requireDb();
   const roomRef = ref(db, `${ROOMS_PATH}/${roomId}`);
 
@@ -607,8 +604,8 @@ export async function pickSeatForParticipantByHost(
       return currentData;
     }
 
-    if (currentData.hostToken !== hostToken) {
-      txErrorMessage = '방장 권한이 일치하지 않습니다.';
+    if (!canControlRoom(currentData, hostToken)) {
+      txErrorMessage = '방장 권한이 없습니다.';
       return;
     }
 

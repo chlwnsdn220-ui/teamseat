@@ -1,4 +1,4 @@
-import { get, onValue, ref, set, update } from 'firebase/database';
+import { get, goOnline, onValue, ref, set, update } from 'firebase/database';
 import { getRealtimeDb, isFirebaseConfigured } from '@/lib/firebase';
 import {
   ActiveDraw,
@@ -176,6 +176,7 @@ interface RawFirebaseRoom {
   id: string;
   title: string;
   hostToken: string;
+  allowEveryoneControl?: boolean;
   status: RoomStatus;
   controlMode: ControlMode;
   drawMethod: DrawMethod;
@@ -233,6 +234,7 @@ function normalizeRoomState(raw: RawFirebaseRoom): RoomState {
     id: raw.id,
     title: raw.title || '부서 회식 자리배치',
     hostToken: raw.hostToken,
+    allowEveryoneControl: Boolean(raw.allowEveryoneControl),
     status: raw.status || 'waiting',
     controlMode: raw.controlMode || 'host_batch',
     drawMethod: raw.drawMethod || 'ladder',
@@ -257,16 +259,15 @@ function participantsToRecord(
 }
 
 /**
- * Verifies that the caller holds a valid hostToken for the given room.
- * Enforced on all host-only mutations in addition to UI gating.
+ * Verifies that the caller can control the room:
+ * - Either holds the matching `hostToken`, OR
+ * - `room.allowEveryoneControl` is enabled (unless `requireStrictHost` is true).
  */
 async function verifyHostPermission(
   roomId: string,
-  hostToken: string
+  hostToken: string | null | undefined,
+  options?: { requireStrictHost?: boolean }
 ): Promise<RoomState> {
-  if (!hostToken || hostToken.trim().length === 0) {
-    throw new Error('방장 권한이 없습니다.');
-  }
   const db = requireDb();
   const roomRef = ref(db, `${ROOMS_PATH}/${roomId}`);
   const snapshot = await get(roomRef);
@@ -276,10 +277,68 @@ async function verifyHostPermission(
   }
 
   const room = normalizeRoomState(snapshot.val() as RawFirebaseRoom);
-  if (room.hostToken !== hostToken) {
-    throw new Error('방장 권한이 일치하지 않습니다.');
+  const isStrictHost = Boolean(hostToken && room.hostToken === hostToken);
+
+  if (options?.requireStrictHost) {
+    if (!isStrictHost) {
+      throw new Error('원래 방장만 권한 설정을 변경할 수 있습니다.');
+    }
+    return room;
+  }
+
+  if (!isStrictHost && !room.allowEveryoneControl) {
+    throw new Error('방장 권한이 없습니다.');
   }
   return room;
+}
+
+/**
+ * Forces Firebase Realtime Database client to reconnect (helpful after mobile
+ * or KakaoTalk in-app browser backgrounding suspends WebSockets).
+ */
+export function forceReconnectDb(): void {
+  const db = getRealtimeDb();
+  if (!db) return;
+  try {
+    goOnline(db);
+  } catch {
+    // Ignore reconnect errors
+  }
+}
+
+/**
+ * Fetches the latest room snapshot directly from Firebase RTDB.
+ */
+export async function fetchRoomSnapshot(
+  roomId: string
+): Promise<RoomState | null> {
+  const db = requireDb();
+  const snapshot = await get(ref(db, `${ROOMS_PATH}/${roomId}`));
+  if (!snapshot.exists()) {
+    return null;
+  }
+  return normalizeRoomState(snapshot.val() as RawFirebaseRoom);
+}
+
+/**
+ * Subscribes to Firebase Realtime Database `.info/connected` state.
+ */
+export function subscribeToConnectionState(
+  onChange: (connected: boolean) => void
+): () => void {
+  if (!isFirebaseConfigured) {
+    onChange(false);
+    return () => {};
+  }
+  const db = getRealtimeDb();
+  if (!db) {
+    onChange(false);
+    return () => {};
+  }
+  const connectedRef = ref(db, '.info/connected');
+  return onValue(connectedRef, (snap) => {
+    onChange(snap.val() === true);
+  });
 }
 
 export async function createRoom(
@@ -304,6 +363,7 @@ export async function createRoom(
     id: roomId,
     title: cleanTitle,
     hostToken,
+    allowEveryoneControl: false,
     status: 'waiting',
     controlMode: 'host_batch',
     drawMethod: 'ladder',
@@ -365,7 +425,7 @@ export function subscribeToRoom(
 
 export async function addParticipant(
   roomId: string,
-  hostToken: string,
+  hostToken: string | null,
   rawName: string
 ): Promise<{ participant: Participant; wasRenamed: boolean }> {
   const trimmed = rawName.trim();
@@ -402,7 +462,7 @@ export async function addParticipant(
 
 export async function addParticipantsBulk(
   roomId: string,
-  hostToken: string,
+  hostToken: string | null,
   rawInput: string
 ): Promise<{
   added: Participant[];
@@ -454,7 +514,7 @@ export async function addParticipantsBulk(
 
 export async function updateParticipantName(
   roomId: string,
-  hostToken: string,
+  hostToken: string | null,
   participantId: string,
   rawNewName: string
 ): Promise<{ finalName: string; wasRenamed: boolean }> {
@@ -485,7 +545,7 @@ export async function updateParticipantName(
 
 export async function removeParticipant(
   roomId: string,
-  hostToken: string,
+  hostToken: string | null,
   participantId: string
 ): Promise<void> {
   const room = await verifyHostPermission(roomId, hostToken);
@@ -507,7 +567,7 @@ export async function removeParticipant(
 
 export async function updateTableSettings(
   roomId: string,
-  hostToken: string,
+  hostToken: string | null,
   settings: { tableLayout?: TableLayout; tableCount?: number }
 ): Promise<void> {
   const room = await verifyHostPermission(roomId, hostToken);
@@ -536,7 +596,7 @@ export async function updateTableSettings(
 
 export async function updateDrawSettings(
   roomId: string,
-  hostToken: string,
+  hostToken: string | null,
   settings: { controlMode?: ControlMode; drawMethod?: DrawMethod }
 ): Promise<void> {
   const room = await verifyHostPermission(roomId, hostToken);
@@ -549,7 +609,7 @@ export async function updateDrawSettings(
 
 export async function updateRoomTitle(
   roomId: string,
-  hostToken: string,
+  hostToken: string | null,
   title: string
 ): Promise<void> {
   await verifyHostPermission(roomId, hostToken);
@@ -565,7 +625,7 @@ export async function updateRoomTitle(
 
 export async function updateRoomStatus(
   roomId: string,
-  hostToken: string,
+  hostToken: string | null,
   status: RoomStatus
 ): Promise<void> {
   await verifyHostPermission(roomId, hostToken);
@@ -573,9 +633,21 @@ export async function updateRoomStatus(
   await update(ref(db, `${ROOMS_PATH}/${roomId}`), { status });
 }
 
+export async function updateAllowEveryoneControl(
+  roomId: string,
+  hostToken: string,
+  allowEveryoneControl: boolean
+): Promise<void> {
+  await verifyHostPermission(roomId, hostToken, { requireStrictHost: true });
+  const db = requireDb();
+  await update(ref(db, `${ROOMS_PATH}/${roomId}`), {
+    allowEveryoneControl,
+  });
+}
+
 export async function resetSeatAssignments(
   roomId: string,
-  hostToken: string
+  hostToken: string | null
 ): Promise<void> {
   const room = await verifyHostPermission(roomId, hostToken);
   const nextParticipants = room.participants.map((p) => ({

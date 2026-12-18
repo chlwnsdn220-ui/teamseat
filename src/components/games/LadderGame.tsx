@@ -173,7 +173,7 @@ export default function LadderGame({
     const finishTimer = window.setTimeout(() => {
       if (cancelled) return;
       setIsAnimating(false);
-      if (isHost && hostToken) {
+      if (isHost) {
         completeDrawSession(room.id, hostToken).catch(() => {
           // Ignore if already completed
         });
@@ -251,7 +251,7 @@ export default function LadderGame({
   }, [room.status, participants, isAnimating]);
 
   async function handleStartBatch() {
-    if (!hostToken || isSubmitting) return;
+    if (!isHost || isSubmitting) return;
     setErrorMsg(null);
     setIsSubmitting(true);
     try {
@@ -266,7 +266,7 @@ export default function LadderGame({
   }
 
   async function handleStartSelfPick() {
-    if (!hostToken || isSubmitting) return;
+    if (!isHost || isSubmitting) return;
     setErrorMsg(null);
     setIsSubmitting(true);
     try {

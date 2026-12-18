@@ -49,6 +49,7 @@ export interface RoomState {
   id: string;
   title: string;
   hostToken: string;
+  allowEveryoneControl: boolean;
   status: RoomStatus;
   controlMode: ControlMode;
   drawMethod: DrawMethod;

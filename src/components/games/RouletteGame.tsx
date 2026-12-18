@@ -254,7 +254,7 @@ export default function RouletteGame({
 
     spinToSector(sectors, targetIndex, 3000, () => {
       setResultBanner('전체 참가자의 좌석 배정이 완료되었습니다!');
-      if (isHost && hostToken) {
+      if (isHost) {
         completeDrawSession(room.id, hostToken).catch(() => {});
       }
     });
@@ -325,7 +325,7 @@ export default function RouletteGame({
   }, [room.controlMode, room.activeDraw?.triggeredAt]);
 
   async function handleStartBatch() {
-    if (!hostToken || isSubmitting) return;
+    if (!isHost || isSubmitting) return;
     setErrorMsg(null);
     setIsSubmitting(true);
     try {
@@ -340,7 +340,7 @@ export default function RouletteGame({
   }
 
   async function handleStartSelfPick() {
-    if (!hostToken || isSubmitting) return;
+    if (!isHost || isSubmitting) return;
     setErrorMsg(null);
     setIsSubmitting(true);
     try {

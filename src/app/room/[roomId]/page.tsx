@@ -15,11 +15,15 @@ import {
   Loader2,
   Map as MapIcon,
   MessageSquareText,
+  RefreshCw,
   RotateCcw,
   Share2,
   Sparkles,
+  Unlock,
   UserCheck,
   Users,
+  Wifi,
+  WifiOff,
 } from 'lucide-react';
 import HostControlPanel from '@/components/HostControlPanel';
 import SeatMapView from '@/components/SeatMapView';
@@ -35,10 +39,14 @@ import {
 } from '@/lib/drawEngine';
 import { isFirebaseConfigured, missingFirebaseEnvVars } from '@/lib/firebase';
 import {
+  fetchRoomSnapshot,
+  forceReconnectDb,
   getStoredHostToken,
   getStoredSelfParticipantId,
   resetSeatAssignments,
+  saveHostToken,
   saveSelfParticipantId,
+  subscribeToConnectionState,
   subscribeToRoom,
 } from '@/lib/roomService';
 import {
@@ -114,6 +122,12 @@ function RoomPageContent({ params }: RoomPageProps) {
   const [selectedSelfId, setSelectedSelfId] = useState<string | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
   const [copiedSummary, setCopiedSummary] = useState(false);
+  const [delegationToast, setDelegationToast] = useState<string | null>(null);
+
+  // Realtime connection & manual refresh state
+  const [isConnected, setIsConnected] = useState<boolean>(true);
+  const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
+  const wasDisconnectedRef = useRef<boolean>(false);
 
   const [activeTab, setActiveTab] = useState<'draw' | 'seatmap'>('draw');
   const [shareModalOpen, setShareModalOpen] = useState(false);
@@ -139,10 +153,44 @@ function RoomPageContent({ params }: RoomPageProps) {
   >(null);
   const highlightTimerRef = useRef<number | null>(null);
 
-  // Hydrate hostToken & self-selected participant from localStorage
+  // Hydrate hostToken (including ?host=<token> delegation) & self-selected participant
   useEffect(() => {
-    setHostToken(getStoredHostToken(roomId));
+    let resolvedToken = getStoredHostToken(roomId);
+
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      const queryHostToken = url.searchParams.get('host')?.trim();
+      if (queryHostToken) {
+        saveHostToken(roomId, queryHostToken);
+        resolvedToken = queryHostToken;
+        // Strip ?host=... from URL immediately for security & clean sharing
+        url.searchParams.delete('host');
+        const cleanUrl = `${url.pathname}${url.search}${url.hash}`;
+        window.history.replaceState({}, '', cleanUrl);
+        setDelegationToast(
+          '호스트 권한을 전달받았습니다. 이제 이 기기에서도 방을 관리할 수 있습니다.'
+        );
+      }
+    }
+
+    setHostToken(resolvedToken);
     setSelectedSelfId(getStoredSelfParticipantId(roomId));
+  }, [roomId]);
+
+  // Force-fetch latest room state from Firebase RTDB
+  const refreshRoom = useCallback(async () => {
+    if (!isFirebaseConfigured) return;
+    setIsRefreshing(true);
+    try {
+      forceReconnectDb();
+      const latest = await fetchRoomSnapshot(roomId);
+      setRoom(latest);
+      setErrorMessage(null);
+    } catch {
+      // Keep current state if transient network hiccup
+    } finally {
+      window.setTimeout(() => setIsRefreshing(false), 350);
+    }
   }, [roomId]);
 
   // Subscribe to realtime room updates
@@ -172,7 +220,52 @@ function RoomPageContent({ params }: RoomPageProps) {
     };
   }, [roomId]);
 
-  const isHost = Boolean(room && hostToken && room.hostToken === hostToken);
+  // Monitor Firebase `.info/connected` and refresh on reconnect
+  useEffect(() => {
+    if (!isFirebaseConfigured) return;
+
+    const unsubscribe = subscribeToConnectionState((connected) => {
+      setIsConnected(connected);
+      if (!connected) {
+        wasDisconnectedRef.current = true;
+      } else if (wasDisconnectedRef.current) {
+        wasDisconnectedRef.current = false;
+        void refreshRoom();
+      }
+    });
+
+    return () => {
+      unsubscribe();
+    };
+  }, [refreshRoom]);
+
+  // Mobile / KakaoTalk in-app browser foreground resume handling
+  useEffect(() => {
+    if (!isFirebaseConfigured || typeof document === 'undefined') return;
+
+    const handleResume = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshRoom();
+      }
+    };
+
+    const handleOnlineOrShow = () => {
+      void refreshRoom();
+    };
+
+    document.addEventListener('visibilitychange', handleResume);
+    window.addEventListener('pageshow', handleOnlineOrShow);
+    window.addEventListener('online', handleOnlineOrShow);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleResume);
+      window.removeEventListener('pageshow', handleOnlineOrShow);
+      window.removeEventListener('online', handleOnlineOrShow);
+    };
+  }, [refreshRoom]);
+
+  const isTrueHost = Boolean(room && hostToken && room.hostToken === hostToken);
+  const canControl = Boolean(isTrueHost || room?.allowEveryoneControl);
 
   const validSelectedSelfId = useMemo(() => {
     if (!room || !selectedSelfId) return null;
@@ -257,7 +350,7 @@ function RoomPageContent({ params }: RoomPageProps) {
   );
 
   async function handleHostSequentialPick(participantId: string) {
-    if (!hostToken || isPickingSequential || isSequentialAnimating) return;
+    if (!canControl || isPickingSequential || isSequentialAnimating) return;
     setSequentialError(null);
     setSequentialResultBanner(null);
     setIsPickingSequential(true);
@@ -304,7 +397,7 @@ function RoomPageContent({ params }: RoomPageProps) {
   }
 
   async function handleConfirmReset() {
-    if (!hostToken || isResetting) return;
+    if (!canControl || isResetting) return;
     setIsResetting(true);
     try {
       await resetSeatAssignments(roomId, hostToken);
@@ -419,26 +512,65 @@ function RoomPageContent({ params }: RoomPageProps) {
                 >
                   {statusMeta.label}
                 </span>
-                {isHost && (
+                {isTrueHost && (
                   <span className="inline-flex items-center gap-1 rounded-full bg-slate-900 px-2 py-0.5 text-[11px] font-semibold text-white">
                     <Crown className="h-3 w-3 text-amber-400" />
                     방장
                   </span>
                 )}
+                {room.allowEveryoneControl && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-blue-200 bg-blue-50 px-2 py-0.5 text-[11px] font-semibold text-blue-700">
+                    <Unlock className="h-3 w-3" />
+                    공동 관리
+                  </span>
+                )}
               </div>
-              <p className="mt-0.5 text-xs text-slate-500">
-                코드{' '}
-                <span className="font-mono font-semibold text-slate-700">
-                  {room.id}
-                </span>{' '}
-                · {room.participants.length}명 ·{' '}
-                {TABLE_LAYOUT_META[room.tableLayout].label} {room.tableCount}개
-              </p>
+              <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500">
+                <span>
+                  코드{' '}
+                  <span className="font-mono font-semibold text-slate-700">
+                    {room.id}
+                  </span>{' '}
+                  · {room.participants.length}명 ·{' '}
+                  {TABLE_LAYOUT_META[room.tableLayout].label} {room.tableCount}
+                  개
+                </span>
+                <span
+                  className={`inline-flex items-center gap-1 text-[11px] font-medium ${
+                    isConnected ? 'text-emerald-600' : 'text-amber-600'
+                  }`}
+                >
+                  {isConnected ? (
+                    <>
+                      <Wifi className="h-3 w-3" />
+                      실시간 연결됨
+                    </>
+                  ) : (
+                    <>
+                      <WifiOff className="h-3 w-3" />
+                      재연결 중...
+                    </>
+                  )}
+                </span>
+              </div>
             </div>
           </div>
 
-          <div className="flex shrink-0 items-center gap-2">
-            {isHost && room.status !== 'waiting' && (
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+            <button
+              type="button"
+              onClick={() => void refreshRoom()}
+              disabled={isRefreshing}
+              aria-label="방 상태 새로고침"
+              title="최신 상태 새로고침"
+              className="inline-flex min-h-[38px] items-center gap-1 rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 transition hover:border-blue-400 hover:bg-blue-50 hover:text-blue-700 disabled:opacity-60"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`}
+              />
+              <span className="hidden sm:inline">새로고침</span>
+            </button>
+            {canControl && room.status !== 'waiting' && (
               <button
                 type="button"
                 onClick={() => setShowResetConfirm(true)}
@@ -472,6 +604,25 @@ function RoomPageContent({ params }: RoomPageProps) {
           </div>
         </div>
       </header>
+
+      {/* Host Delegation Acquisition Toast */}
+      {delegationToast && (
+        <div className="mx-auto mt-3 max-w-5xl px-4 sm:px-6">
+          <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-semibold text-emerald-800">
+            <span className="flex items-center gap-2">
+              <Crown className="h-4 w-4 shrink-0 text-amber-500" />
+              {delegationToast}
+            </span>
+            <button
+              type="button"
+              onClick={() => setDelegationToast(null)}
+              className="rounded px-2 py-0.5 text-[11px] text-emerald-700 hover:bg-emerald-100"
+            >
+              닫기
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Completed Result Share Banner */}
       {room.status === 'completed' && !isSequentialAnimating && (
@@ -516,7 +667,7 @@ function RoomPageContent({ params }: RoomPageProps) {
                   </>
                 )}
               </button>
-              {isHost && (
+              {canControl && (
                 <button
                   type="button"
                   onClick={() => setShowResetConfirm(true)}
@@ -609,7 +760,7 @@ function RoomPageContent({ params }: RoomPageProps) {
                   <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
                   <span>{sequentialResultBanner}</span>
                 </div>
-              ) : !isHost ? (
+              ) : !canControl ? (
                 <div className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs font-medium text-slate-700">
                   <Sparkles className="h-4 w-4 shrink-0 text-blue-600" />
                   <span>
@@ -620,7 +771,7 @@ function RoomPageContent({ params }: RoomPageProps) {
                 </div>
               ) : null}
 
-              {isHost && (
+              {canControl && (
                 <div>
                   <div className="mb-2.5 flex items-center justify-between">
                     <div className="flex items-center gap-1.5">
@@ -737,7 +888,7 @@ function RoomPageContent({ params }: RoomPageProps) {
               {room.drawMethod === 'ladder' && (
                 <LadderGame
                   room={room}
-                  isHost={isHost}
+                  isHost={canControl}
                   hostToken={hostToken}
                   selectedSelfId={validSelectedSelfId}
                   onSequentialStateChange={handleSequentialStateChange}
@@ -746,7 +897,7 @@ function RoomPageContent({ params }: RoomPageProps) {
               {room.drawMethod === 'ball' && (
                 <BallDrawGame
                   room={room}
-                  isHost={isHost}
+                  isHost={canControl}
                   hostToken={hostToken}
                   selectedSelfId={validSelectedSelfId}
                   onSequentialStateChange={handleSequentialStateChange}
@@ -755,7 +906,7 @@ function RoomPageContent({ params }: RoomPageProps) {
               {room.drawMethod === 'roulette' && (
                 <RouletteGame
                   room={room}
-                  isHost={isHost}
+                  isHost={canControl}
                   hostToken={hostToken}
                   selectedSelfId={validSelectedSelfId}
                   onSequentialStateChange={handleSequentialStateChange}
@@ -832,8 +983,12 @@ function RoomPageContent({ params }: RoomPageProps) {
             </section>
           )}
 
-          {isHost && hostToken ? (
-            <HostControlPanel room={room} hostToken={hostToken} />
+          {canControl ? (
+            <HostControlPanel
+              room={room}
+              hostToken={hostToken}
+              isTrueHost={isTrueHost}
+            />
           ) : (
             <section className="rounded-2xl border border-slate-200 bg-white shadow-xs">
               <div className="border-b border-slate-100 px-5 py-4">

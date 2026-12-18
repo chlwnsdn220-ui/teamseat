@@ -132,7 +132,7 @@ export default function BallDrawGame({
 
       const doneTimer = window.setTimeout(() => {
         if (cancelled) return;
-        if (isHost && hostToken) {
+        if (isHost) {
           completeDrawSession(room.id, hostToken).catch(() => {});
         }
       }, room.participants.length * perRevealDelay + 600);
@@ -214,7 +214,7 @@ export default function BallDrawGame({
   }, [room.status, room.participants.length, isMixing]);
 
   async function handleStartBatch() {
-    if (!hostToken || isSubmitting) return;
+    if (!isHost || isSubmitting) return;
     setErrorMsg(null);
     setIsSubmitting(true);
     try {
@@ -229,7 +229,7 @@ export default function BallDrawGame({
   }
 
   async function handleStartSelfPick() {
-    if (!hostToken || isSubmitting) return;
+    if (!isHost || isSubmitting) return;
     setErrorMsg(null);
     setIsSubmitting(true);
     try {

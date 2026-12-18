@@ -7,12 +7,15 @@ import {
   Dices,
   Edit3,
   GitBranch,
+  KeyRound,
   LayoutGrid,
   Minus,
   Plus,
   RectangleHorizontal,
   Settings2,
+  ShieldCheck,
   Trash2,
+  Unlock,
   UserCheck,
   UserPlus,
   Users,
@@ -31,6 +34,7 @@ import {
   addParticipant,
   addParticipantsBulk,
   removeParticipant,
+  updateAllowEveryoneControl,
   updateDrawSettings,
   updateParticipantName,
   updateTableSettings,
@@ -38,12 +42,42 @@ import {
 
 interface HostControlPanelProps {
   room: RoomState;
-  hostToken: string;
+  hostToken: string | null;
+  isTrueHost: boolean;
+}
+
+async function copyDelegationLinkSafe(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fallback for KakaoTalk / restricted in-app browsers
+    }
+  }
+  if (typeof document !== 'undefined') {
+    try {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.setAttribute('readonly', '');
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      const copied = document.execCommand('copy');
+      document.body.removeChild(textarea);
+      return copied;
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 export default function HostControlPanel({
   room,
   hostToken,
+  isTrueHost,
 }: HostControlPanelProps) {
   const [inputMode, setInputMode] = useState<'single' | 'bulk'>('single');
   const [singleName, setSingleName] = useState('');
@@ -53,6 +87,7 @@ export default function HostControlPanel({
   const [editingName, setEditingName] = useState('');
 
   const [isBusy, setIsBusy] = useState(false);
+  const [copiedDelegationLink, setCopiedDelegationLink] = useState(false);
   const [notice, setNotice] = useState<{
     type: 'info' | 'error';
     message: string;
@@ -247,6 +282,45 @@ export default function HostControlPanel({
     }
   }
 
+  async function handleCopyDelegationLink() {
+    if (!hostToken || typeof window === 'undefined') return;
+    const delegationUrl = `${window.location.origin}/room/${room.id}?host=${encodeURIComponent(hostToken)}`;
+    const ok = await copyDelegationLinkSafe(delegationUrl);
+    if (ok) {
+      setCopiedDelegationLink(true);
+      showNotice(
+        'info',
+        '호스트 권한 위임 링크가 복사되었습니다. 다른 기기나 팀원에게 전달해 주세요.'
+      );
+      window.setTimeout(() => setCopiedDelegationLink(false), 2500);
+    } else {
+      showNotice('error', '링크 복사에 실패했습니다. 다시 시도해 주세요.');
+    }
+  }
+
+  async function handleToggleAllowEveryone() {
+    if (!hostToken || !isTrueHost || isBusy) return;
+    const nextValue = !room.allowEveryoneControl;
+    setIsBusy(true);
+    setNotice(null);
+    try {
+      await updateAllowEveryoneControl(room.id, hostToken, nextValue);
+      showNotice(
+        'info',
+        nextValue
+          ? '모든 참가자에게 인원 수정 및 추첨 진행 권한이 열렸습니다.'
+          : '방장 전용 제어 모드로 전환되었습니다.'
+      );
+    } catch (err) {
+      showNotice(
+        'error',
+        err instanceof Error ? err.message : '권한 설정 변경에 실패했습니다.'
+      );
+    } finally {
+      setIsBusy(false);
+    }
+  }
+
   const drawMethodIcons: Record<DrawMethod, typeof GitBranch> = {
     ladder: GitBranch,
     ball: Dices,
@@ -269,7 +343,7 @@ export default function HostControlPanel({
           </div>
         </div>
         <span className="rounded-md bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-700">
-          Host Only
+          {isTrueHost ? 'Host Only' : '공동 관리'}
         </span>
       </div>
 
@@ -649,6 +723,89 @@ export default function HostControlPanel({
             })}
           </div>
         </div>
+
+        {/* 5. Host Delegation & Open Control (Strict Host Only) */}
+        {isTrueHost && hostToken && (
+          <div className="space-y-3.5 bg-slate-50/50 p-5">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="h-4 w-4 text-slate-600" />
+              <h3 className="text-sm font-semibold text-slate-900">
+                호스트 권한 공유 및 위임
+              </h3>
+            </div>
+
+            {/* 5a. Copy Host Delegation Link */}
+            <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+              <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-slate-900">
+                    다른 기기·팀원에게 호스트 권한 위임
+                  </p>
+                  <p className="mt-0.5 text-[11px] leading-relaxed text-slate-500">
+                    전용 링크로 접속하면 자동으로 방장 권한이 부여됩니다.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleCopyDelegationLink}
+                  className={`inline-flex min-h-[38px] shrink-0 items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+                    copiedDelegationLink
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                      : 'border-slate-300 bg-slate-900 text-white hover:bg-blue-700'
+                  }`}
+                >
+                  {copiedDelegationLink ? (
+                    <>
+                      <Check className="h-3.5 w-3.5" />
+                      위임 링크 복사됨
+                    </>
+                  ) : (
+                    <>
+                      <KeyRound className="h-3.5 w-3.5" />
+                      호스트 권한 공유/위임 링크 복사
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {/* 5b. Allow Everyone Control Toggle */}
+            <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <Unlock className="h-3.5 w-3.5 text-blue-600" />
+                    <p className="text-xs font-semibold text-slate-900">
+                      모두에게 진행/추첨 권한 열기
+                    </p>
+                  </div>
+                  <p className="mt-0.5 text-[11px] leading-relaxed text-slate-500">
+                    켜두면 일반 참가자도 인원 수정·테이블 변경·추첨 시작을 함께
+                    진행할 수 있습니다.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={room.allowEveryoneControl}
+                  disabled={isBusy}
+                  onClick={handleToggleAllowEveryone}
+                  className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus:outline-none focus:ring-2 focus:ring-blue-600/30 disabled:opacity-50 ${
+                    room.allowEveryoneControl ? 'bg-blue-600' : 'bg-slate-300'
+                  }`}
+                >
+                  <span
+                    className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-xs transition ${
+                      room.allowEveryoneControl
+                        ? 'translate-x-5'
+                        : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </section>
   );
