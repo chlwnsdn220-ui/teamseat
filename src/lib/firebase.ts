@@ -12,11 +12,51 @@ function sanitizeEnvValue(value: string | undefined): string | undefined {
   return cleaned.length > 0 ? cleaned : undefined;
 }
 
+/**
+ * Extracts a clean `https://...` Firebase Realtime Database origin URL even if
+ * the environment variable accidentally contains whitespace, quotes, or
+ * Markdown link syntax such as `[https://...](https://...)`.
+ */
+function extractDatabaseUrl(value: string | undefined): string | undefined {
+  const cleaned = sanitizeEnvValue(value);
+  if (!cleaned) {
+    return undefined;
+  }
+
+  // 1. Handle Markdown link format: [label](https://...)
+  const markdownMatch = cleaned.match(/\[[^\]]*\]\((https?:\/\/[^\s)]+)\)/i);
+  let candidate = markdownMatch ? markdownMatch[1] : cleaned;
+
+  // 2. Fallback: extract first http(s):// URL substring from any surrounding noise
+  if (!/^https?:\/\//i.test(candidate)) {
+    const urlMatch = candidate.match(/https?:\/\/[^\s'"<>[\]()]+/i);
+    if (urlMatch) {
+      candidate = urlMatch[0];
+    }
+  }
+
+  candidate = candidate.trim().replace(/^['"]+|['"]+$/g, '').replace(/\/+$/, '');
+
+  // Ensure https protocol
+  if (/^http:\/\//i.test(candidate)) {
+    candidate = candidate.replace(/^http:\/\//i, 'https://');
+  }
+
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol === 'https:' && parsed.hostname.length > 0) {
+      // Realtime Database root URL should be the clean origin (no stray path chars)
+      return parsed.origin;
+    }
+  } catch {
+    // Fall through and return candidate so diagnostic logs show what arrived
+  }
+
+  return candidate;
+}
+
 const rawDatabaseUrl = process.env.NEXT_PUBLIC_FIREBASE_DATABASE_URL;
-const sanitizedDatabaseUrl = sanitizeEnvValue(rawDatabaseUrl)?.replace(
-  /\/+$/,
-  ''
-);
+const sanitizedDatabaseUrl = extractDatabaseUrl(rawDatabaseUrl);
 
 const firebaseConfig = {
   apiKey: sanitizeEnvValue(process.env.NEXT_PUBLIC_FIREBASE_API_KEY),
@@ -64,7 +104,7 @@ export function getFirebaseApp(): FirebaseApp | null {
       missingFirebaseEnvVars,
       {
         rawDatabaseUrl: JSON.stringify(rawDatabaseUrl),
-        sanitizedDatabaseUrl: JSON.stringify(firebaseConfig.databaseURL),
+        extractedDatabaseUrl: JSON.stringify(firebaseConfig.databaseURL),
       }
     );
     return null;
@@ -77,7 +117,8 @@ export function getFirebaseApp(): FirebaseApp | null {
     return cachedApp;
   } catch (error) {
     console.error('[TeamSeat] Firebase initialization failed:', error, {
-      databaseURL: JSON.stringify(firebaseConfig.databaseURL),
+      rawDatabaseUrl: JSON.stringify(rawDatabaseUrl),
+      extractedDatabaseUrl: JSON.stringify(firebaseConfig.databaseURL),
       projectId: JSON.stringify(firebaseConfig.projectId),
     });
     return null;
@@ -100,8 +141,8 @@ export function getRealtimeDb(): Database | null {
     console.error(
       '[TeamSeat] Invalid NEXT_PUBLIC_FIREBASE_DATABASE_URL. Expected an https:// URL.',
       {
-        rawValue: JSON.stringify(rawDatabaseUrl),
-        sanitizedValue: JSON.stringify(firebaseConfig.databaseURL),
+        rawDatabaseUrl: JSON.stringify(rawDatabaseUrl),
+        extractedDatabaseUrl: JSON.stringify(firebaseConfig.databaseURL),
       }
     );
     return null;
@@ -122,8 +163,8 @@ export function getRealtimeDb(): Database | null {
       '[TeamSeat] Firebase Realtime Database init failed:',
       error,
       {
-        rawValue: JSON.stringify(rawDatabaseUrl),
-        sanitizedValue: JSON.stringify(firebaseConfig.databaseURL),
+        rawDatabaseUrl: JSON.stringify(rawDatabaseUrl),
+        extractedDatabaseUrl: JSON.stringify(firebaseConfig.databaseURL),
       }
     );
     return null;
